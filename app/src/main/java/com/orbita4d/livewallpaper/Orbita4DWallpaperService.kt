@@ -9,39 +9,28 @@ import android.hardware.SensorManager
 import android.service.wallpaper.WallpaperService
 import android.view.Choreographer
 import android.view.SurfaceHolder
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.sin
+import java.io.File
+import kotlin.math.*
 import kotlin.random.Random
 
-/**
- * Motor nativo de Papel de Parede 4D sincronizado com Choreographer (até 120 Hz no Cubot King Kong X 5G).
- * Usa Sensor.TYPE_ROTATION_VECTOR para paralaxe de profundidade suave com estrelas, meteoros e faíscas.
- */
 class Orbita4DWallpaperService : WallpaperService() {
-    override fun onCreateEngine(): Engine = OrbitaEngine()
 
-    private inner class OrbitaEngine : Engine(), SensorEventListener, Choreographer.FrameCallback {
-        private val choreographer = Choreographer.getInstance()
+    override fun onCreateEngine(): Engine = Orbita4DEngine()
+
+    inner class Orbita4DEngine : Engine(), SensorEventListener, Choreographer.FrameCallback {
+
         private val sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         private val rotationSensor: Sensor? =
-            sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-                ?: sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+            sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+                ?: sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+        private val accelSensor: Sensor? =
+            sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
-        private val bgBitmap: Bitmap = BitmapFactory.decodeResource(resources, R.drawable.wallpaper_bg)
-        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        private val starPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val meteorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(226, 236, 255)
-            strokeCap = Paint.Cap.ROUND
-            strokeWidth = 3f
-        }
-        private val emberPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-
-        private var widthPx = 1080
-        private var heightPx = 2408
+        private val choreographer = Choreographer.getInstance()
         private var visible = false
-        private var lastFrameNs = 0L
+        private var widthPx = 0
+        private var heightPx = 0
+        private var lastFrameNanos = 0L
         private var elapsedSec = 0f
 
         private var targetTiltX = 0f
@@ -55,59 +44,100 @@ class Orbita4DWallpaperService : WallpaperService() {
         private var basePitch: Float? = null
         private var baseRoll: Float? = null
 
+        private var bgBitmap: Bitmap? = null
+        private var lastCustomTimestamp = -1L
 
-        private val stars = Array(180) { i ->
-            val depth = if (i < 95) 0.25f + Random.nextFloat() * 0.25f
-                        else if (i < 150) 0.55f + Random.nextFloat() * 0.3f
-                        else 0.9f + Random.nextFloat() * 0.55f
+        private val camera = Camera()
+        private val matrix3D = Matrix()
+
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        private val starPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val nebulaPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val emberPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val meteorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            strokeWidth = 4f
+            strokeCap = Paint.Cap.ROUND
+        }
+
+        private val stars = Array(240) { i ->
+            val depth = when {
+                i < 110 -> 0.35f + Random.nextFloat() * 0.3f
+                i < 185 -> 0.85f + Random.nextFloat() * 0.45f
+                else -> 1.55f + Random.nextFloat() * 0.85f
+            }
             val tint = when (i % 5) {
-                0 -> Color.rgb(219, 234, 254)
-                1 -> Color.rgb(254, 243, 199)
+                0 -> Color.rgb(186, 230, 253)
+                1 -> Color.rgb(253, 224, 71)
+                2 -> Color.rgb(216, 180, 254)
                 else -> Color.WHITE
             }
             Star(
                 x = Random.nextFloat(),
                 y = Random.nextFloat(),
                 depth = depth,
-                size = 1.4f + depth * Random.nextFloat() * 3.1f,
+                size = 1.6f + depth * 2.4f,
                 phase = Random.nextFloat() * 6.28f,
                 color = tint,
-                speed = 0.004f + depth * 0.009f
+                speed = 0.008f + depth * 0.022f
             )
         }
 
-        private val embers = Array(36) {
+        private val embers = Array(45) {
             Ember(
                 progress = Random.nextFloat(),
-                driftX = (Random.nextFloat() - 0.5f) * 0.28f,
-                size = 2.2f + Random.nextFloat() * 4.2f,
-                speed = 0.14f + Random.nextFloat() * 0.16f
+                driftX = (Random.nextFloat() - 0.5f) * 0.35f,
+                size = 2.5f + Random.nextFloat() * 4.5f,
+                speed = 0.08f + Random.nextFloat() * 0.14f
             )
         }
 
-        private var meteorCooldown = 2.2f
+        private var meteorCooldown = 1.2f
         private var meteorLife = 0f
         private var meteorX = 0f
         private var meteorY = 0f
 
-        override fun onSurfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-            super.onSurfaceChanged(holder, format, width, height)
-            widthPx = width
-            heightPx = height
+        private fun ensureBitmapLoaded() {
+            val prefs = getSharedPreferences("orbita_prefs", Context.MODE_PRIVATE)
+            val useCustom = prefs.getBoolean("use_custom", false)
+            val customFile = File(filesDir, "custom_bg.jpg")
+
+            if (useCustom && customFile.exists()) {
+                val mod = customFile.lastModified()
+                if (bgBitmap == null || mod != lastCustomTimestamp) {
+                    bgBitmap = BitmapFactory.decodeFile(customFile.absolutePath)
+                    lastCustomTimestamp = mod
+                }
+            } else if (bgBitmap == null || lastCustomTimestamp != 0L) {
+                bgBitmap = BitmapFactory.decodeResource(resources, R.drawable.wallpaper_bg)
+                lastCustomTimestamp = 0L
+            }
         }
 
         override fun onVisibilityChanged(visible: Boolean) {
             this.visible = visible
             if (visible) {
+                basePitch = null
+                baseRoll = null
+                ensureBitmapLoaded()
                 rotationSensor?.let {
                     sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+                } ?: accelSensor?.let {
+                    sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
                 }
-                lastFrameNs = System.nanoTime()
+                lastFrameNanos = System.nanoTime()
                 choreographer.postFrameCallback(this)
             } else {
                 sensorManager.unregisterListener(this)
                 choreographer.removeFrameCallback(this)
             }
+        }
+
+        override fun onSurfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+            super.onSurfaceChanged(holder, format, width, height)
+            widthPx = width
+            heightPx = height
+            ensureBitmapLoaded()
         }
 
         override fun onOffsetsChanged(
@@ -119,20 +149,27 @@ class Orbita4DWallpaperService : WallpaperService() {
         }
 
         override fun onSensorChanged(event: SensorEvent) {
-            if (event.sensor.type == Sensor.TYPE_ROTATION_VECTOR) {
+            if (event.sensor.type == Sensor.TYPE_GAME_ROTATION_VECTOR ||
+                event.sensor.type == Sensor.TYPE_ROTATION_VECTOR
+            ) {
                 SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
                 SensorManager.getOrientation(rotationMatrix, orientation)
                 val pitch = orientation[1]
                 val roll = orientation[2]
-                if (basePitch == null || baseRoll == null) {
+
+                if (basePitch == null) {
                     basePitch = pitch
                     baseRoll = roll
                 }
-                targetTiltX = (((roll - (baseRoll ?: 0f)) * 2.1f).coerceIn(-1f, 1f))
-                targetTiltY = (((pitch - (basePitch ?: 0f)) * 1.9f).coerceIn(-1f, 1f))
+                basePitch = basePitch!! + (pitch - basePitch!!) * 0.015f
+                baseRoll = baseRoll!! + (roll - baseRoll!!) * 0.015f
+
+                // Alta sensibilidade estilo Pixel 4D
+                targetTiltX = ((roll - baseRoll!!) * 3.2f).coerceIn(-1.4f, 1.4f)
+                targetTiltY = ((pitch - basePitch!!) * 3.2f).coerceIn(-1.4f, 1.4f)
             } else if (event.sensor.type == Sensor.TYPE_ACCELEROMETER) {
-                targetTiltX = ((-event.values[0] / 5.5f).coerceIn(-1f, 1f))
-                targetTiltY = (((event.values[1] - 4.5f) / 6.0f).coerceIn(-1f, 1f))
+                targetTiltX = (-event.values[0] / 4.2f).coerceIn(-1.4f, 1.4f)
+                targetTiltY = ((event.values[1] - 5.5f) / 4.2f).coerceIn(-1.4f, 1.4f)
             }
         }
 
@@ -140,97 +177,121 @@ class Orbita4DWallpaperService : WallpaperService() {
 
         override fun doFrame(frameTimeNanos: Long) {
             if (!visible) return
-            val dt = ((frameTimeNanos - lastFrameNs).coerceIn(1_000_000L, 50_000_000L)) / 1_000_000_000f
-            lastFrameNs = frameTimeNanos
+            val dt = ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+            lastFrameNanos = frameTimeNanos
             elapsedSec += dt
 
-            val homeShift = (launcherOffsetX - 0.5f) * 0.45f
-            val autoX = sin(elapsedSec * 0.42f) * 0.14f
-            val autoY = cos(elapsedSec * 0.31f) * 0.08f
-            val desiredX = (targetTiltX + homeShift + autoX).coerceIn(-1.2f, 1.2f)
-            val desiredY = (targetTiltY + autoY).coerceIn(-1.1f, 1.1f)
-
-            val lerp = (dt * 4.2f).coerceIn(0f, 1f)
-            tiltX += (desiredX - tiltX) * lerp
-            tiltY += (desiredY - tiltY) * lerp
+            // Interpolação rápida e fluida
+            tiltX += (targetTiltX - tiltX) * 0.16f
+            tiltY += (targetTiltY - tiltY) * 0.16f
 
             drawScene(dt)
             choreographer.postFrameCallback(this)
         }
 
         private fun drawScene(dt: Float) {
+            if (widthPx <= 0 || heightPx <= 0) return
             val holder = surfaceHolder
             var canvas: Canvas? = null
             try {
-                canvas = holder.lockHardwareCanvas() ?: holder.lockCanvas()
-                if (canvas == null) return
+                canvas = holder.lockCanvas() ?: return
+                canvas.drawColor(Color.parseColor("#03050A"))
 
-                canvas.drawColor(Color.parseColor("#04060B"))
+                val prefs = getSharedPreferences("orbita_prefs", Context.MODE_PRIVATE)
+                val isRear = prefs.getBoolean("rear_screen", false)
 
-                // 1. Background artwork with overscan parallax
-                val overscan = 1.12f
-                val imgRatio = bgBitmap.width.toFloat() / bgBitmap.height.toFloat()
-                val viewRatio = widthPx.toFloat() / heightPx.toFloat()
-                val drawW: Float
-                val drawH: Float
-                if (viewRatio > imgRatio) {
-                    drawW = widthPx * overscan
-                    drawH = drawW / imgRatio
-                } else {
-                    drawH = heightPx * overscan
-                    drawW = drawH * imgRatio
-                }
-                val shiftX = -tiltX * (widthPx * 0.036f)
-                val shiftY = -tiltY * (heightPx * 0.025f)
-                val left = (widthPx - drawW) * 0.5f + shiftX
-                val top = (heightPx - drawH) * 0.5f + shiftY
-                val dst = RectF(left, top, left + drawW, top + drawH)
-                canvas.drawBitmap(bgBitmap, null, dst, bgPaint)
+                val pageShift = (launcherOffsetX - 0.5f) * 95f
+                val totalShiftX = tiltX * 145f - pageShift
+                val totalShiftY = tiltY * 145f
 
-                // 2. Multi-layer 3D moving twinkling stars
-                for (star in stars) {
-                    star.x = (star.x + star.speed * dt) % 1f
-                    star.y = (star.y + star.speed * 0.35f * dt) % 1f
-                    val px = star.x * widthPx + tiltX * widthPx * 0.08f * star.depth
-                    val py = star.y * heightPx + tiltY * heightPx * 0.06f * star.depth
-                    val twinkle = 0.45f + 0.55f * sin(elapsedSec * (1.8f + star.depth * 2f) + star.phase)
-                    starPaint.color = star.color
-                    starPaint.alpha = (twinkle * 235).toInt().coerceIn(20, 255)
-                    canvas.drawCircle(px, py, star.size, starPaint)
+                // 1. Plano de Fundo com Inclinação 3D real + Zoom Dinâmico (Estilo Pixel 4D)
+                bgBitmap?.let { bmp ->
+                    val baseScale = max(
+                        widthPx.toFloat() / bmp.width,
+                        heightPx.toFloat() / bmp.height
+                    ) * if (isRear) 1.22f else 1.32f
+
+                    val pulseZoom = 1f + sin(elapsedSec * 0.9f) * 0.025f + (abs(tiltX) + abs(tiltY)) * 0.03f
+                    val scale = baseScale * pulseZoom
+
+                    canvas.save()
+                    canvas.translate(widthPx * 0.5f + totalShiftX, heightPx * 0.5f + totalShiftY)
+
+                    camera.save()
+                    camera.rotateY(tiltX * 11f)
+                    camera.rotateX(-tiltY * 11f)
+                    camera.getMatrix(matrix3D)
+                    camera.restore()
+
+                    canvas.concat(matrix3D)
+                    canvas.scale(scale, scale)
+                    canvas.drawBitmap(bmp, -bmp.width * 0.5f, -bmp.height * 0.5f, bgPaint)
+                    canvas.restore()
                 }
 
-                // 3. Drifting amber embers from wrecked ship core
-                val originX = widthPx * 0.50f + tiltX * widthPx * 0.02f
-                val originY = heightPx * 0.48f + tiltY * heightPx * 0.015f
+                // 2. Brilho Nebulosa Atmosférica (camada intermediária)
+                nebulaPaint.shader = RadialGradient(
+                    widthPx * 0.5f + totalShiftX * 1.4f,
+                    heightPx * 0.45f + totalShiftY * 1.4f,
+                    max(widthPx, heightPx) * 0.65f,
+                    intArrayOf(
+                        Color.argb(48, 245, 158, 11),
+                        Color.argb(28, 56, 189, 248),
+                        Color.TRANSPARENT
+                    ),
+                    floatArrayOf(0f, 0.5f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawRect(0f, 0f, widthPx.toFloat(), heightPx.toFloat(), nebulaPaint)
+
+                // 3. Estrelas em 3 Camadas de Profundidade (Paralaxe Intensa)
+                for (s in stars) {
+                    s.y -= s.speed * dt
+                    if (s.y < -0.05f) {
+                        s.y = 1.05f
+                        s.x = Random.nextFloat()
+                    }
+                    val sx = ((s.x * widthPx + totalShiftX * s.depth * 1.65f) % widthPx + widthPx) % widthPx
+                    val sy = ((s.y * heightPx + totalShiftY * s.depth * 1.65f) % heightPx + heightPx) % heightPx
+                    val twinkle = 0.5f + 0.5f * sin(elapsedSec * 3.5f + s.phase)
+
+                    starPaint.color = s.color
+                    starPaint.alpha = (110 + twinkle * 145).toInt().coerceIn(0, 255)
+                    canvas.drawCircle(sx, sy, s.size * (0.85f + twinkle * 0.35f), starPaint)
+                }
+
+                // 4. Faíscas/Poeira Cósmica em Primeiro Plano (Movimento Opsto/Rápido)
                 for (e in embers) {
-                    e.progress = (e.progress + e.speed * dt) % 1f
+                    e.progress += e.speed * dt
+                    if (e.progress > 1f) e.progress -= 1f
                     val p = e.progress
-                    val ex = originX + e.driftX * widthPx * (0.4f + p * 1.4f) + sin(p * 6f + elapsedSec) * 18f
-                    val ey = originY - p * heightPx * 0.24f
-                    val alpha = sin(p * PI.toFloat()).coerceIn(0f, 1f) * 220f
-                    emberPaint.color = Color.rgb(251, 168, 48)
+                    val ex = widthPx * (0.5f + e.driftX * p * 2.2f) + totalShiftX * 2.3f
+                    val ey = heightPx * (0.85f - p * 0.75f) + totalShiftY * 2.3f
+                    val alpha = sin(p * PI.toFloat()).coerceIn(0f, 1f) * 210f
+
+                    emberPaint.color = Color.rgb(251, 191, 36)
                     emberPaint.alpha = alpha.toInt()
-                    canvas.drawCircle(ex, ey, e.size * (1f - p * 0.45f), emberPaint)
+                    canvas.drawCircle(ex, ey, e.size * (1f - p * 0.35f), emberPaint)
                 }
 
-                // 4. Shooting meteor streaks
+                // 5. Meteoros Cruzando o Espaço
                 if (meteorCooldown > 0f) {
                     meteorCooldown -= dt
                     if (meteorCooldown <= 0f) {
-                        meteorX = widthPx * (0.25f + Random.nextFloat() * 0.72f)
-                        meteorY = heightPx * (0.04f + Random.nextFloat() * 0.28f)
-                        meteorLife = 0.72f
+                        meteorX = widthPx * (0.2f + Random.nextFloat() * 0.75f)
+                        meteorY = heightPx * (0.05f + Random.nextFloat() * 0.3f)
+                        meteorLife = 0.65f
                     }
                 } else {
                     meteorLife -= dt
                     if (meteorLife <= 0f) {
-                        meteorCooldown = 3.5f + Random.nextFloat() * 5.0f
+                        meteorCooldown = 2.2f + Random.nextFloat() * 3.5f
                     } else {
-                        meteorX -= 760f * dt
-                        meteorY += 380f * dt
-                        val alpha = sin((meteorLife / 0.72f) * PI.toFloat()).coerceIn(0f, 1f) * 210f
+                        meteorX -= 920f * dt
+                        meteorY += 460f * dt
+                        val alpha = sin((meteorLife / 0.65f) * PI.toFloat()).coerceIn(0f, 1f) * 230f
                         meteorPaint.alpha = alpha.toInt()
-                        canvas.drawLine(meteorX, meteorY, meteorX + 125f, meteorY - 62f, meteorPaint)
+                        canvas.drawLine(meteorX, meteorY, meteorX + 150f, meteorY - 75f, meteorPaint)
                     }
                 }
             } finally {
@@ -248,10 +309,12 @@ class Orbita4DWallpaperService : WallpaperService() {
         }
     }
 }
-        private data class Star(
-            var x: Float, var y: Float, val depth: Float,
-            val size: Float, val phase: Float, val color: Int, val speed: Float
-        )
-        private data class Ember(
-            var progress: Float, val driftX: Float, val size: Float, val speed: Float
-        )
+
+private data class Star(
+    var x: Float, var y: Float, val depth: Float,
+    val size: Float, val phase: Float, val color: Int, val speed: Float
+)
+
+private data class Ember(
+    var progress: Float, val driftX: Float, val size: Float, val speed: Float
+)
