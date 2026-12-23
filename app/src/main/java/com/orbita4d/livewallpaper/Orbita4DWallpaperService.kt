@@ -55,13 +55,6 @@ class Orbita4DWallpaperService : WallpaperService() {
         private var basePitch: Float? = null
         private var baseRoll: Float? = null
 
-        private data class Star(
-            var x: Float, var y: Float, val depth: Float,
-            val size: Float, val phase: Float, val color: Int, val speed: Float
-        )
-        private data class Ember(
-            var progress: Float, val driftX: Float, val size: Float, val speed: Float
-        )
 
         private val stars = Array(180) { i ->
             val depth = if (i < 95) 0.25f + Random.nextFloat() * 0.25f
@@ -255,3 +248,10 @@ class Orbita4DWallpaperService : WallpaperService() {
         }
     }
 }
+        private data class Star(
+            var x: Float, var y: Float, val depth: Float,
+            val size: Float, val phase: Float, val color: Int, val speed: Float
+        )
+        private data class Ember(
+            var progress: Float, val driftX: Float, val size: Float, val speed: Float
+        )
